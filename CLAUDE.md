@@ -4,64 +4,61 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-This is an e-commerce data utilities project that provides query functions for a SQLite database. The project uses TypeScript.
-
-## Database Schema
-
-The SQLite database contains tables for a complete e-commerce system including:
-
-- customers, addresses, customer_segments, customer_activity_log
-- products, categories, inventory, warehouses
-- orders, order_items
-- reviews
-- promotions
-
-See `schema.ts` for the complete database schema definition.
-
-## Project Structure
-
-- `src/main.ts` - Entry point (currently minimal implementation)
-- `src/schema.ts` - Database schema creation functions
-- `src/queries/` - Directory containing all query modules:
-  - `customer_queries.ts` - Customer-related queries
-  - `product_queries.ts` - Product catalog queries
-  - `order_queries.ts` - Order management queries
-  - `analytics_queries.ts` - Analytics and reporting queries
-  - `inventory_queries.ts` - Inventory management queries
-  - `promotion_queries.ts` - Promotion queries
-  - `review_queries.ts` - Product review queries
-  - `shipping_queries.ts` - Shipping queries
+This is an e-commerce data utilities project that provides query functions for a SQLite database. The project uses TypeScript with ES2022 modules (`"type": "module"` in `package.json`).
 
 ## Development Commands
 
 ```bash
 # Install dependencies
-npm run setup
+npm run setup          # npm install + generates .claude/settings.local.json from template
+
+# Run the main cron job script
+node --import tsx/esm src/main.ts
+
+# Run the Agent SDK demo
+npm run sdk            # runs sdk.ts via tsx
 ```
 
-## Working with Queries
+## Environment Variables
 
-All query functions return Promises and follow these patterns:
+`SLACK_WEBHOOK_URL` must be set for `main.ts` to send alerts. Add it to `.env` or the system environment.
 
-- Single record queries use `db.get()`
-- Multiple record queries use `db.all()`
-- Use parameterized queries to prevent SQL injection
-- Handle errors by rejecting the Promise
+## Architecture
 
-Example query pattern:
+### Cron job (`src/main.ts`)
 
-```typescript
-export function getCustomerByEmail(db: Database, email: string): Promise<any> {
-  const query = `SELECT * FROM customers WHERE email = ?`;
-  return new Promise((resolve, reject) => {
-    db.get(query, [email], (err, row) => {
-      if (err) reject(err);
-      else resolve(row);
-    });
-  });
-}
-```
+Runs once per day. Opens `ecommerce.db`, ensures the schema exists, then queries for pending orders older than 3 days and sends a Slack alert per order to `#order-alerts` via `src/slack.ts`.
+
+### Query modules (`src/queries/`)
+
+All database query functions live here — this is enforced by a hook (see below). Functions return `Promise<any>` or `Promise<any[]>` and use parameterized queries via `db.get()` / `db.all()`. Column names must match `src/schema.ts` (e.g. `id`, `created_at`, `customer_id` — not `order_id`, `order_date`).
+
+### Agent SDK (`sdk.ts`, `hooks/query_hook.js`)
+
+Uses `@anthropic-ai/claude-agent-sdk` (`query()`) to run Claude Code as a subprocess. `query_hook.js` uses this to review proposed query additions for duplication against existing queries — currently short-circuited (`process.exit(0)` at top of `main()`).
+
+### Hooks (`.claude/settings.local.json`)
+
+Generated from `.claude/settings.example.json` by `npm run setup` (replaces `$PWD`).
+
+| Event | Matcher | Hook | Behavior |
+|---|---|---|---|
+| PreToolUse | `Write\|Edit\|MultiEdit` | `hooks/query_hook.js` | Blocks writes to `src/queries/` if new query duplicates existing functionality (currently disabled) |
+| PreToolUse | `Read` | `hooks/read_hook.js` | Blocks reads of `.env` files |
+| PostToolUse | `Write\|Edit\|MultiEdit` | prettier + `hooks/tsc.js` | Auto-formats file, then type-checks entire project via TypeScript compiler API |
+
+Exit code 2 from any hook = hard block with the hook's stderr as feedback.
+
+### Database Schema
+
+Defined in `src/schema.ts` via `createSchema()`. Key tables and their primary key / FK conventions:
+- `customers` — `id`, FK'd from `orders.customer_id`
+- `orders` — `id`, `status` (`pending`|`processing`|`shipped`|`delivered`|`cancelled`|`refunded`), `created_at`
+- `order_items` — `id`, FK `order_id`, `product_id`
+- `products` — `id`, FK `category_id`
+- `inventory` — composite unique `(product_id, warehouse_id)`
 
 ## Critical Guidance
 
-- Critical: All database queries must be written in the ./src/queries dir
+- All database queries must be written in `./src/queries/`
+- The `package-lock.json` resolved URL for `@anthropic-ai/claude-agent-sdk` may point to a private Artifactory registry. If `npm install` fails with E401, update the `resolved` field for that package to `https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.1.5.tgz`
